@@ -1,0 +1,10 @@
+fastapi
+streamlit[pdf]
+langchain-text-splitters
+pypdf
+openai
+qdrant-client
+python-dotenv
+python-multipart
+uvicorn
+requests
