@@ -5,6 +5,7 @@ import requests
 import streamlit as st
 
 API_BASE_URL = os.getenv("API_BASE_URL", "http://localhost:8000").rstrip("/")
+APP_TOKEN = os.getenv("APP_TOKEN", "")
 MAX_UPLOAD_MB = 4
 ERROR_MARK = "⚠️"
 
@@ -15,7 +16,18 @@ st.header("Chat with your PDF")
 if "sid" not in st.query_params:
     st.query_params["sid"] = uuid.uuid4().hex
 SESSION_ID = st.query_params["sid"]
-HEADERS = {"X-Session-Id": SESSION_ID}
+
+
+def client_id() -> str:
+    """The backend only sees Streamlit's servers, so pass the visitor's IP for the daily question limit."""
+    forwarded = st.context.headers.get("X-Forwarded-For", "")
+    ip = forwarded.split(",")[0].strip() or (st.context.ip_address or "")
+    return f"ip:{ip}" if ip else f"session:{SESSION_ID}"
+
+
+HEADERS = {"X-Session-Id": SESSION_ID, "X-Client-Id": client_id()}
+if APP_TOKEN:
+    HEADERS["X-App-Token"] = APP_TOKEN
 
 
 def error_detail(response: requests.Response) -> str:
@@ -35,11 +47,25 @@ if "ingested" not in st.session_state:
     except (requests.RequestException, ValueError):
         pass
 
+if "quota" not in st.session_state:
+    st.session_state.quota = None
+    try:
+        response = requests.get(f"{API_BASE_URL}/quota", headers=HEADERS, timeout=10)
+        if response.ok:
+            st.session_state.quota = response.json()
+    except (requests.RequestException, ValueError):
+        pass
+
 if "pdf_bytes" not in st.session_state:
     st.session_state.pdf_bytes = None
 
 if "chat_history" not in st.session_state:
     st.session_state.chat_history = []
+
+
+def out_of_questions() -> bool:
+    quota = st.session_state.quota or {}
+    return quota.get("limit", 0) > 0 and quota.get("remaining") == 0
 
 
 def clear_all():
@@ -63,12 +89,18 @@ def stream_chat_response(message, history):
             timeout=120,
         )
     except requests.RequestException:
-        yield f"{ERROR_MARK} Tidak bisa terhubung ke backend di {API_BASE_URL}."
+        yield f"{ERROR_MARK} Can't reach the backend right now. Please try again in a moment."
         return
 
+    if response.status_code == 429 and st.session_state.quota:
+        st.session_state.quota["remaining"] = 0
     if response.status_code != 200:
         yield f"{ERROR_MARK} {error_detail(response)}"
         return
+
+    remaining = response.headers.get("X-Questions-Remaining", "")
+    if st.session_state.quota and remaining.lstrip("-").isdigit():
+        st.session_state.quota["remaining"] = int(remaining)
 
     response.encoding = "utf-8"
     for chunk in response.iter_content(chunk_size=None, decode_unicode=True):
@@ -77,44 +109,51 @@ def stream_chat_response(message, history):
 
 
 with st.sidebar:
-    st.subheader("Dokumen")
+    st.subheader("Document")
     if st.session_state.ingested:
-        st.write(st.session_state.document_name or "Dokumen sebelumnya")
-        if st.button("Ganti / hapus dokumen"):
+        st.write(st.session_state.document_name or "Your previous document")
+        if st.button("Replace / remove document", icon=":material/swap_horiz:"):
             clear_all()
             st.rerun()
-        if st.session_state.chat_history and st.button("Bersihkan chat"):
+        if st.session_state.chat_history and st.button("Clear chat", icon=":material/delete:"):
             st.session_state.chat_history = []
             st.rerun()
     else:
-        st.caption("Belum ada dokumen.")
-    st.caption(f"Maks {MAX_UPLOAD_MB} MB per PDF. Dokumen dihapus otomatis setelah 24 jam.")
+        st.caption("No document yet.")
+    st.caption(f"Max {MAX_UPLOAD_MB} MB per PDF. Documents are deleted automatically after 24 hours.")
+
+    quota = st.session_state.quota
+    if quota and quota.get("limit", 0) > 0:
+        st.divider()
+        left, limit = quota.get("remaining", 0), quota["limit"]
+        st.progress(left / limit, text=f"Questions left today: **{left} / {limit}**")
+        st.caption("Each visitor gets a few free questions a day.")
 
 
 if not st.session_state.ingested:
-    st.write("Mulai dengan meng-upload PDF, lalu tanyakan apa saja tentang isinya.")
+    st.write("Upload a PDF, then ask anything about what's inside.")
 
-    uploaded_file = st.file_uploader("Upload PDF", type=["pdf"])
+    uploaded_file = st.file_uploader("Upload a PDF", type=["pdf"])
 
     if uploaded_file is not None:
         size_mb = uploaded_file.size / (1024 * 1024)
         too_big = size_mb > MAX_UPLOAD_MB
         if too_big:
-            st.error(f"File {size_mb:.1f} MB terlalu besar. Maksimal {MAX_UPLOAD_MB} MB.")
+            st.error(f"This file is {size_mb:.1f} MB, the limit is {MAX_UPLOAD_MB} MB.")
         else:
             st.pdf(uploaded_file)
 
-        if st.button("Ingest", disabled=too_big, type="primary"):
+        if st.button("Process document", disabled=too_big, type="primary", icon=":material/upload:"):
             file_bytes = uploaded_file.getvalue()
             files = {"file": (uploaded_file.name, file_bytes, "application/pdf")}
 
-            with st.spinner("Membaca dan mengindeks dokumen..."):
+            with st.spinner("Reading and indexing the document..."):
                 try:
                     response = requests.post(
                         f"{API_BASE_URL}/documents", files=files, headers=HEADERS, timeout=180
                     )
                 except requests.RequestException:
-                    st.error(f"Tidak bisa terhubung ke backend di {API_BASE_URL}.")
+                    st.error("Can't reach the backend right now. Please try again in a moment.")
                     response = None
 
             if response is not None:
@@ -124,28 +163,32 @@ if not st.session_state.ingested:
                     st.session_state.document_name = uploaded_file.name
                     st.session_state.pdf_bytes = file_bytes
                     st.session_state.chat_history = []
+                    pages = data.get("pages", "?")
                     st.session_state.flash = (
-                        f"Dokumen siap: {data.get('pages', '?')} halaman, {data['chunks_indexed']} potongan teks."
+                        f"Ready: {pages} page{'s' if pages != 1 else ''}, {data['chunks_indexed']} text chunks indexed."
                     )
                     st.rerun()
                 else:
-                    st.error(f"Gagal memproses dokumen: {error_detail(response)}")
+                    st.error(f"Couldn't process the document: {error_detail(response)}")
 else:
     if "flash" in st.session_state:
         st.success(st.session_state.pop("flash"))
 
     if st.session_state.pdf_bytes:
-        with st.expander("Lihat PDF", expanded=False):
+        with st.expander("Show PDF", expanded=False):
             st.pdf(st.session_state.pdf_bytes)
 
-    st.subheader("Tanya dokumenmu")
+    st.subheader("Ask your document")
 
     for msg in st.session_state.chat_history:
         with st.chat_message(msg["role"]):
             st.write(msg["content"])
 
-    user_input = st.chat_input("Tanyakan sesuatu tentang dokumenmu...")
-    if user_input:
+    if out_of_questions():
+        st.info("You've used all your free questions for today. Come back tomorrow!", icon=":material/hourglass_empty:")
+
+    user_input = st.chat_input("Ask something about your document...", disabled=out_of_questions())
+    if user_input and not out_of_questions():
         history = list(st.session_state.chat_history)
 
         with st.chat_message("user"):
@@ -158,3 +201,4 @@ else:
         if not str(answer).startswith(ERROR_MARK):
             st.session_state.chat_history.append({"role": "user", "content": user_input})
             st.session_state.chat_history.append({"role": "assistant", "content": answer})
+        st.rerun()

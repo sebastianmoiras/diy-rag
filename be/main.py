@@ -13,6 +13,7 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 from psycopg2.extras import execute_values
 from pydantic import BaseModel, Field
 
+import ratelimit
 from resources import Resources, get_resources
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -53,7 +54,7 @@ class ChatRequest(BaseModel):
 
 def get_session_id(x_session_id: str | None = Header(default=None)) -> str:
     if not x_session_id or not SESSION_ID_RE.match(x_session_id):
-        raise HTTPException(status_code=400, detail="Header X-Session-Id wajib diisi (8-64 karakter huruf/angka/-).")
+        raise HTTPException(status_code=400, detail="The X-Session-Id header is required (8-64 letters, digits or dashes).")
     return x_session_id
 
 
@@ -83,11 +84,11 @@ def extract_pdf_text(contents: bytes) -> tuple[str, int]:
     try:
         reader = pypdf.PdfReader(BytesIO(contents))
         if reader.is_encrypted and not reader.decrypt(""):
-            raise HTTPException(status_code=400, detail="PDF ini diproteksi password dan tidak bisa dibaca.")
+            raise HTTPException(status_code=400, detail="This PDF is password-protected and can't be read.")
     except HTTPException:
         raise
     except Exception:
-        raise HTTPException(status_code=400, detail="File bukan PDF yang valid atau rusak.")
+        raise HTTPException(status_code=400, detail="This file isn't a valid PDF, or it's damaged.")
 
     pages = []
     for page in reader.pages:
@@ -113,29 +114,29 @@ def upload_document(
 ):
     filename = file.filename or "document.pdf"
     if file.content_type not in ("application/pdf", "application/octet-stream", None) and not filename.lower().endswith(".pdf"):
-        raise HTTPException(status_code=400, detail="Hanya file PDF yang didukung.")
+        raise HTTPException(status_code=400, detail="Only PDF files are supported.")
 
     contents = file.file.read(MAX_UPLOAD_BYTES + 1)
     if len(contents) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail=f"File terlalu besar (maks {MAX_UPLOAD_BYTES // (1024 * 1024)} MB).")
+        raise HTTPException(status_code=413, detail=f"File is too large (max {MAX_UPLOAD_BYTES // (1024 * 1024)} MB).")
 
     full_text, page_count = extract_pdf_text(contents)
     if not full_text.strip():
         raise HTTPException(
             status_code=400,
-            detail="Tidak ada teks yang bisa diekstrak. PDF hasil scan (gambar) belum didukung.",
+            detail="No text could be extracted. Scanned (image-only) PDFs aren't supported yet.",
         )
 
     splitter = RecursiveCharacterTextSplitter(chunk_size=800, chunk_overlap=100)
     chunks = splitter.split_text(full_text)
     if len(chunks) > MAX_CHUNKS:
-        raise HTTPException(status_code=413, detail=f"Dokumen terlalu panjang ({len(chunks)} potongan, maks {MAX_CHUNKS}).")
+        raise HTTPException(status_code=413, detail=f"Document is too long ({len(chunks)} chunks, max {MAX_CHUNKS}).")
 
     try:
         embeddings = embed_texts(resources, chunks)
     except Exception:
         logger.exception("Embedding failed")
-        raise HTTPException(status_code=502, detail="Gagal membuat embedding. Coba lagi sebentar lagi.")
+        raise HTTPException(status_code=502, detail="Couldn't create embeddings. Please try again shortly.")
 
     document_id = str(uuid.uuid4())
     rows = [
@@ -159,7 +160,7 @@ def upload_document(
             )
     except Exception:
         logger.exception("Database write failed")
-        raise HTTPException(status_code=502, detail="Gagal menyimpan dokumen ke database.")
+        raise HTTPException(status_code=502, detail="Couldn't save the document.")
 
     return {
         "document_id": document_id,
@@ -197,14 +198,20 @@ def clear_documents(
             cur.execute("DELETE FROM diyrag.chunks WHERE session_id = %s", (session_id,))
     except Exception:
         logger.exception("Clearing documents failed")
-        raise HTTPException(status_code=502, detail="Gagal menghapus dokumen.")
+        raise HTTPException(status_code=502, detail="Couldn't delete the document.")
     return {"message": "Document cleared"}
 
 
-@app.post("/chat")
+@app.get("/quota", dependencies=[Depends(ratelimit.check_token)])
+def quota(left: int = Depends(ratelimit.remaining)):
+    return {"remaining": left, "limit": ratelimit.PER_DAY}
+
+
+@app.post("/chat", dependencies=[Depends(ratelimit.check_token)])
 def chat(
     request: ChatRequest,
     session_id: str = Depends(get_session_id),
+    client: str = Depends(ratelimit.client_key),
     resources: Resources = Depends(get_resources),
 ):
     try:
@@ -216,7 +223,10 @@ def chat(
         raise HTTPException(status_code=502, detail="Database tidak dapat dihubungi.")
 
     if not has_document:
-        raise HTTPException(status_code=400, detail="Belum ada dokumen yang di-upload.")
+        raise HTTPException(status_code=400, detail="No document has been uploaded yet.")
+
+    # Counted only once the question can actually be answered.
+    left = ratelimit.consume(client, resources)
 
     try:
         query_embedding = to_pgvector(embed_texts(resources, [request.message])[0])
@@ -231,7 +241,7 @@ def chat(
             results = [row[0] for row in cur.fetchall()]
     except Exception:
         logger.exception("Retrieval failed")
-        raise HTTPException(status_code=502, detail="Gagal mencari konteks dokumen. Coba lagi.")
+        raise HTTPException(status_code=502, detail="Couldn't search the document. Please try again.")
 
     context = "\n\n---\n\n".join(results)
 
@@ -262,6 +272,8 @@ def chat(
                     yield delta
         except Exception:
             logger.exception("Chat stream failed")
-            yield "\n\n⚠️ Jawaban terputus karena error di server. Coba kirim ulang pertanyaannya."
+            yield "\n\n⚠️ The answer was cut off by a server error. Please send your question again."
 
-    return StreamingResponse(generate(), media_type="text/plain; charset=utf-8")
+    return StreamingResponse(
+        generate(), media_type="text/plain; charset=utf-8", headers={"X-Questions-Remaining": str(left)}
+    )
