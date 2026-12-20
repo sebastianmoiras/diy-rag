@@ -233,12 +233,18 @@ def chat(
 
         # Small documents hand over the whole thing; large ones are bounded to max_context_chunks.
         with resources.db() as cur:
+            # Pick the most relevant chunks, then put them back in document order so the
+            # model reads them as running text (this matters for "summarize" questions).
             cur.execute(
-                "SELECT content FROM diyrag.chunks WHERE session_id = %s "
-                "ORDER BY embedding <=> %s::vector LIMIT %s",
+                "SELECT filename, content FROM ("
+                "  SELECT filename, content, chunk_index FROM diyrag.chunks WHERE session_id = %s "
+                "  ORDER BY embedding <=> %s::vector LIMIT %s"
+                ") top ORDER BY chunk_index",
                 (session_id, query_embedding, resources.max_context_chunks),
             )
-            results = [row[0] for row in cur.fetchall()]
+            fetched = cur.fetchall()
+            filename = fetched[0][0] if fetched else "the document"
+            results = [row[1] for row in fetched]
     except Exception:
         logger.exception("Retrieval failed")
         raise HTTPException(status_code=502, detail="Couldn't search the document. Please try again.")
@@ -246,11 +252,16 @@ def chat(
     context = "\n\n---\n\n".join(results)
 
     system_prompt = (
-        "You are a helpful assistant that answers questions using only the "
-        "context below, extracted from a document the user uploaded. "
-        "If the answer isn't in the context, say you don't know. "
-        "Always reply in the language the user wrote their question in, even if the document is in another language.\n\n"
-        f"Context:\n{context}"
+        f'You are a helpful assistant for questions about a document the user uploaded, "{filename}". '
+        "The excerpts below come from that document (in reading order, possibly with gaps). "
+        "When the user says \"it\", \"this\" or \"the document\", they mean this document.\n"
+        "- Answer from the excerpts. Broad questions such as what the document is about, a summary, "
+        "its main points or a list of its requirements should be answered by summarising the excerpts.\n"
+        "- Only say the document doesn't cover something when the excerpts truly contain nothing relevant, "
+        "and then say briefly what the document does cover.\n"
+        "- Never use outside knowledge to fill in facts about the document.\n"
+        "- Always reply in the language the user wrote their question in, even if the document is in another language.\n\n"
+        f"Excerpts:\n{context}"
     )
 
     messages = [{"role": "system", "content": system_prompt}]
