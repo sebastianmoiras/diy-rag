@@ -1,7 +1,6 @@
 import logging
 import os
 import re
-import time
 import uuid
 from io import BytesIO
 from typing import Literal
@@ -11,18 +10,8 @@ from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from langchain_text_splitters import RecursiveCharacterTextSplitter
+from psycopg2.extras import execute_values
 from pydantic import BaseModel, Field
-from qdrant_client.models import (
-    Distance,
-    FieldCondition,
-    Filter,
-    FilterSelector,
-    MatchValue,
-    PayloadSchemaType,
-    PointStruct,
-    Range,
-    VectorParams,
-)
 
 from resources import Resources, get_resources
 
@@ -33,7 +22,7 @@ logger = logging.getLogger("diy_rag")
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_MB", "4")) * 1024 * 1024
 MAX_CHUNKS = int(os.getenv("MAX_CHUNKS", "1500"))
 EMBED_BATCH_SIZE = 64
-UPSERT_BATCH_SIZE = 100
+INSERT_BATCH_SIZE = 100
 SESSION_TTL_SECONDS = int(os.getenv("SESSION_TTL_HOURS", "24")) * 3600
 MAX_HISTORY_MESSAGES = 10
 MAX_MESSAGE_CHARS = 4000
@@ -68,50 +57,24 @@ def get_session_id(x_session_id: str | None = Header(default=None)) -> str:
     return x_session_id
 
 
-def session_filter(session_id: str) -> Filter:
-    return Filter(must=[FieldCondition(key="session_id", match=MatchValue(value=session_id))])
+def to_pgvector(values: list[float]) -> str:
+    """pgvector's text format, e.g. '[0.1,0.2]', so no extra driver adapter is needed."""
+    return "[" + ",".join(repr(float(v)) for v in values) + "]"
 
 
-def ensure_collection(resources: Resources, vector_size: int) -> None:
-    if resources.qdrant.collection_exists(resources.collection_name):
-        return
-
-    try:
-        resources.qdrant.create_collection(
-            collection_name=resources.collection_name,
-            vectors_config=VectorParams(size=vector_size, distance=Distance.COSINE),
-        )
-    except Exception:
-        # Another request may have created it a moment ago.
-        if not resources.qdrant.collection_exists(resources.collection_name):
-            raise
-
-    for field, schema in (("session_id", PayloadSchemaType.KEYWORD), ("created_at", PayloadSchemaType.FLOAT)):
-        try:
-            resources.qdrant.create_payload_index(resources.collection_name, field_name=field, field_schema=schema)
-        except Exception:
-            logger.warning("Could not create payload index for %s (it may already exist)", field)
-
-
-def purge_stale(resources: Resources) -> None:
-    """Public deployment: drop sessions older than the TTL so the collection does not grow forever."""
-    cutoff = time.time() - SESSION_TTL_SECONDS
-    try:
-        resources.qdrant.delete(
-            collection_name=resources.collection_name,
-            points_selector=FilterSelector(
-                filter=Filter(must=[FieldCondition(key="created_at", range=Range(lt=cutoff))])
-            ),
-        )
-    except Exception:
-        logger.exception("Could not purge stale sessions")
+def purge_stale(cur) -> None:
+    """Public deployment: drop sessions older than the TTL so the table does not grow forever."""
+    cur.execute(
+        "DELETE FROM diyrag.chunks WHERE created_at < now() - make_interval(secs => %s)",
+        (SESSION_TTL_SECONDS,),
+    )
 
 
 def embed_texts(resources: Resources, texts: list[str]) -> list[list[float]]:
     vectors: list[list[float]] = []
     for start in range(0, len(texts), EMBED_BATCH_SIZE):
         batch = texts[start:start + EMBED_BATCH_SIZE]
-        response = resources.openrouter_client.embeddings.create(model=resources.embeddings_model, input=batch)
+        response = resources.llm_client.embeddings.create(model=resources.embeddings_model, input=batch)
         vectors.extend(item.embedding for item in sorted(response.data, key=lambda d: d.index))
     return vectors
 
@@ -175,41 +138,28 @@ def upload_document(
         raise HTTPException(status_code=502, detail="Gagal membuat embedding. Coba lagi sebentar lagi.")
 
     document_id = str(uuid.uuid4())
-    created_at = time.time()
+    rows = [
+        (str(uuid.uuid4()), session_id, document_id, filename, i, chunk.replace("\x00", ""), to_pgvector(emb))
+        for i, (chunk, emb) in enumerate(zip(chunks, embeddings))
+    ]
 
     try:
-        ensure_collection(resources, len(embeddings[0]))
-        purge_stale(resources)
-
-        # One document per session: replace this session's previous upload, leave everyone else's alone.
-        resources.qdrant.delete(
-            collection_name=resources.collection_name,
-            points_selector=FilterSelector(filter=session_filter(session_id)),
-        )
-
-        points = [
-            PointStruct(
-                id=str(uuid.uuid4()),
-                vector=emb,
-                payload={
-                    "text": chunk,
-                    "document_id": document_id,
-                    "chunk_index": i,
-                    "session_id": session_id,
-                    "filename": filename,
-                    "created_at": created_at,
-                },
-            )
-            for i, (chunk, emb) in enumerate(zip(chunks, embeddings))
-        ]
-        for start in range(0, len(points), UPSERT_BATCH_SIZE):
-            resources.qdrant.upsert(
-                collection_name=resources.collection_name,
-                points=points[start:start + UPSERT_BATCH_SIZE],
+        # One transaction: the old document is only gone once the new one is fully stored.
+        with resources.db() as cur:
+            purge_stale(cur)
+            # One document per session: replace this session's previous upload, leave everyone else's alone.
+            cur.execute("DELETE FROM diyrag.chunks WHERE session_id = %s", (session_id,))
+            execute_values(
+                cur,
+                "INSERT INTO diyrag.chunks "
+                "(id, session_id, document_id, filename, chunk_index, content, embedding) VALUES %s",
+                rows,
+                template="(%s::uuid, %s, %s::uuid, %s, %s, %s, %s::vector)",
+                page_size=INSERT_BATCH_SIZE,
             )
     except Exception:
-        logger.exception("Qdrant write failed")
-        raise HTTPException(status_code=502, detail="Gagal menyimpan dokumen ke vector database.")
+        logger.exception("Database write failed")
+        raise HTTPException(status_code=502, detail="Gagal menyimpan dokumen ke database.")
 
     return {
         "document_id": document_id,
@@ -225,22 +175,16 @@ def documents_status(
     resources: Resources = Depends(get_resources),
 ):
     try:
-        if not resources.qdrant.collection_exists(resources.collection_name):
-            return {"ingested": False}
-
-        points, _ = resources.qdrant.scroll(
-            collection_name=resources.collection_name,
-            scroll_filter=session_filter(session_id),
-            limit=1,
-            with_payload=["filename"],
-        )
+        with resources.db() as cur:
+            cur.execute("SELECT filename FROM diyrag.chunks WHERE session_id = %s LIMIT 1", (session_id,))
+            row = cur.fetchone()
     except Exception:
         logger.exception("Status check failed")
-        raise HTTPException(status_code=502, detail="Vector database tidak dapat dihubungi.")
+        raise HTTPException(status_code=502, detail="Database tidak dapat dihubungi.")
 
-    if not points:
+    if not row:
         return {"ingested": False}
-    return {"ingested": True, "filename": points[0].payload.get("filename")}
+    return {"ingested": True, "filename": row[0]}
 
 
 @app.delete("/documents")
@@ -249,11 +193,8 @@ def clear_documents(
     resources: Resources = Depends(get_resources),
 ):
     try:
-        if resources.qdrant.collection_exists(resources.collection_name):
-            resources.qdrant.delete(
-                collection_name=resources.collection_name,
-                points_selector=FilterSelector(filter=session_filter(session_id)),
-            )
+        with resources.db() as cur:
+            cur.execute("DELETE FROM diyrag.chunks WHERE session_id = %s", (session_id,))
     except Exception:
         logger.exception("Clearing documents failed")
         raise HTTPException(status_code=502, detail="Gagal menghapus dokumen.")
@@ -267,39 +208,32 @@ def chat(
     resources: Resources = Depends(get_resources),
 ):
     try:
-        if not resources.qdrant.collection_exists(resources.collection_name):
-            raise HTTPException(status_code=400, detail="Belum ada dokumen yang di-upload.")
-
-        total_chunks = resources.qdrant.count(
-            collection_name=resources.collection_name,
-            count_filter=session_filter(session_id),
-            exact=True,
-        ).count
-    except HTTPException:
-        raise
+        with resources.db() as cur:
+            cur.execute("SELECT EXISTS (SELECT 1 FROM diyrag.chunks WHERE session_id = %s)", (session_id,))
+            has_document = cur.fetchone()[0]
     except Exception:
-        logger.exception("Qdrant count failed")
-        raise HTTPException(status_code=502, detail="Vector database tidak dapat dihubungi.")
+        logger.exception("Document check failed")
+        raise HTTPException(status_code=502, detail="Database tidak dapat dihubungi.")
 
-    if total_chunks == 0:
+    if not has_document:
         raise HTTPException(status_code=400, detail="Belum ada dokumen yang di-upload.")
 
     try:
-        query_embedding = embed_texts(resources, [request.message])[0]
+        query_embedding = to_pgvector(embed_texts(resources, [request.message])[0])
 
         # Small documents hand over the whole thing; large ones are bounded to max_context_chunks.
-        limit = min(resources.max_context_chunks, total_chunks)
-        results = resources.qdrant.query_points(
-            collection_name=resources.collection_name,
-            query=query_embedding,
-            query_filter=session_filter(session_id),
-            limit=limit,
-        ).points
+        with resources.db() as cur:
+            cur.execute(
+                "SELECT content FROM diyrag.chunks WHERE session_id = %s "
+                "ORDER BY embedding <=> %s::vector LIMIT %s",
+                (session_id, query_embedding, resources.max_context_chunks),
+            )
+            results = [row[0] for row in cur.fetchall()]
     except Exception:
         logger.exception("Retrieval failed")
         raise HTTPException(status_code=502, detail="Gagal mencari konteks dokumen. Coba lagi.")
 
-    context = "\n\n---\n\n".join(point.payload["text"] for point in results)
+    context = "\n\n---\n\n".join(results)
 
     system_prompt = (
         "You are a helpful assistant that answers questions using only the "
@@ -315,7 +249,7 @@ def chat(
 
     def generate():
         try:
-            stream = resources.openrouter_client.chat.completions.create(
+            stream = resources.llm_client.chat.completions.create(
                 model=resources.chat_model,
                 messages=messages,
                 stream=True,

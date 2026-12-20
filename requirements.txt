@@ -3,7 +3,7 @@ streamlit[pdf]
 langchain-text-splitters
 pypdf
 openai
-qdrant-client
+psycopg2-binary
 python-dotenv
 python-multipart
 uvicorn
