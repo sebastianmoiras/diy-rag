@@ -249,7 +249,7 @@ def chat(
         "You are a helpful assistant that answers questions using only the "
         "context below, extracted from a document the user uploaded. "
         "If the answer isn't in the context, say you don't know. "
-        "Reply in the same language as the user's question.\n\n"
+        "Always reply in the language the user wrote their question in, even if the document is in another language.\n\n"
         f"Context:\n{context}"
     )
 

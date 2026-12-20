@@ -18,14 +18,33 @@ if "sid" not in st.query_params:
 SESSION_ID = st.query_params["sid"]
 
 
-def client_id() -> str:
-    """The backend only sees Streamlit's servers, so pass the visitor's IP for the daily question limit."""
-    forwarded = st.context.headers.get("X-Forwarded-For", "")
-    ip = forwarded.split(",")[0].strip() or (st.context.ip_address or "")
-    return f"ip:{ip}" if ip else f"session:{SESSION_ID}"
+# A random id kept in the visitor's browser (localStorage), so a refresh or a new tab doesn't reset
+# their daily question count. On Streamlit Cloud the server can't see visitors' real IPs.
+_VISITOR_JS = """
+export default function(component) {
+    const { setStateValue } = component;
+    let id = null;
+    try {
+        id = window.localStorage.getItem("diyrag_visitor_id");
+        if (!id) {
+            id = crypto.randomUUID();
+            window.localStorage.setItem("diyrag_visitor_id", id);
+        }
+    } catch (e) {
+        id = null;
+    }
+    if (id) setStateValue("visitor", id);
+}
+"""
 
+if not st.session_state.get("visitor_id"):
+    _visitor = st.components.v2.component("diyrag_visitor_id", js=_VISITOR_JS)
+    _result = _visitor(key="diyrag_visitor", on_visitor_change=lambda: None, height=0)
+    if getattr(_result, "visitor", None):
+        st.session_state.visitor_id = str(_result.visitor)[:64]
 
-HEADERS = {"X-Session-Id": SESSION_ID, "X-Client-Id": client_id()}
+CLIENT_ID = f"visitor:{st.session_state.visitor_id}" if st.session_state.get("visitor_id") else f"session:{SESSION_ID}"
+HEADERS = {"X-Session-Id": SESSION_ID, "X-Client-Id": CLIENT_ID}
 if APP_TOKEN:
     HEADERS["X-App-Token"] = APP_TOKEN
 
@@ -47,12 +66,13 @@ if "ingested" not in st.session_state:
     except (requests.RequestException, ValueError):
         pass
 
-if "quota" not in st.session_state:
-    st.session_state.quota = None
+if st.session_state.get("quota_for") != CLIENT_ID:
+    st.session_state.setdefault("quota", None)
     try:
-        response = requests.get(f"{API_BASE_URL}/quota", headers=HEADERS, timeout=10)
+        response = requests.get(f"{API_BASE_URL}/quota", headers=HEADERS, timeout=25)
         if response.ok:
             st.session_state.quota = response.json()
+            st.session_state.quota_for = CLIENT_ID
     except (requests.RequestException, ValueError):
         pass
 
