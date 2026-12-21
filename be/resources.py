@@ -10,7 +10,7 @@ load_dotenv()
 
 REQUIRED_ENV = ["OPENAI_API_KEY", "DATABASE_URL"]
 
-# Supabase puts pgvector in the "extensions" schema; the table lives in "diyrag".
+# pgvector di schema extensions, tabel di schema diyrag
 SEARCH_PATH = "diyrag, extensions, public"
 
 
@@ -25,8 +25,7 @@ class Resources:
         self.chat_model = os.getenv("CHAT_MODEL", "gpt-4o-mini")
         self.max_context_chunks = 30
 
-        # OpenAI by default. OPENAI_BASE_URL can point at any OpenAI-compatible API
-        # (e.g. https://openrouter.ai/api/v1) without code changes.
+        # default openai, bisa diganti pake OPENAI_BASE_URL (misal openrouter)
         self.llm_client = OpenAI(
             api_key=os.getenv("OPENAI_API_KEY"),
             base_url=os.getenv("OPENAI_BASE_URL") or None,
@@ -42,16 +41,11 @@ class Resources:
 
     @contextmanager
     def db(self):
-        """One short transaction on a fresh connection.
-
-        Serverless (Vercel) keeps no long-lived process, so the Supabase transaction pooler
-        (port 6543) does the pooling. Commits on success, rolls back on error, always closes.
-        """
         conn = psycopg2.connect(self.database_url, sslmode=self.sslmode, connect_timeout=10)
         try:
             with conn:
                 with conn.cursor() as cur:
-                    # LOCAL: lasts for this transaction only, which is what the pooler keeps.
+                    # LOCAL = cuma buat transaksi ini
                     cur.execute(f"SET LOCAL search_path = {SEARCH_PATH}")
                     yield cur
         finally:
@@ -64,5 +58,4 @@ def _resources() -> Resources:
 
 
 def get_resources() -> Resources:
-    """FastAPI dependency. Lazy + cached, so it also works where lifespan events do not run (serverless)."""
     return _resources()

@@ -19,10 +19,10 @@ from resources import Resources, get_resources
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("diy_rag")
 
-# Vercel rejects request bodies above ~4.5 MB, so stay under that by default.
+# vercel nolak body di atas ~4.5 MB
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_MB", "4")) * 1024 * 1024
 MAX_CHUNKS = int(os.getenv("MAX_CHUNKS", "1500"))
-# Documents up to this size go to the model whole (~30k tokens); longer ones use vector search.
+# dokumen sampe segini dikirim utuh, lebih dari itu pake vector search
 FULL_DOC_MAX_CHARS = int(os.getenv("FULL_DOC_MAX_CHARS", "120000"))
 EMBED_BATCH_SIZE = 64
 INSERT_BATCH_SIZE = 100
@@ -61,12 +61,10 @@ def get_session_id(x_session_id: str | None = Header(default=None)) -> str:
 
 
 def to_pgvector(values: list[float]) -> str:
-    """pgvector's text format, e.g. '[0.1,0.2]', so no extra driver adapter is needed."""
     return "[" + ",".join(repr(float(v)) for v in values) + "]"
 
 
 def purge_stale(cur) -> None:
-    """Public deployment: drop sessions older than the TTL so the table does not grow forever."""
     cur.execute(
         "DELETE FROM diyrag.chunks WHERE created_at < now() - make_interval(secs => %s)",
         (SESSION_TTL_SECONDS,),
@@ -147,10 +145,10 @@ def upload_document(
     ]
 
     try:
-        # One transaction: the old document is only gone once the new one is fully stored.
+        # 1 transaksi, dokumen lama baru kehapus kalo yang baru udah ke-save
         with resources.db() as cur:
             purge_stale(cur)
-            # One document per session: replace this session's previous upload, leave everyone else's alone.
+            # 1 dokumen per session, ganti yang lama
             cur.execute("DELETE FROM diyrag.chunks WHERE session_id = %s", (session_id,))
             execute_values(
                 cur,
@@ -227,7 +225,7 @@ def chat(
     if not has_document:
         raise HTTPException(status_code=400, detail="No document has been uploaded yet.")
 
-    # Counted only once the question can actually be answered.
+    # kuota dikurangin kalo pertanyaannya beneran bisa dijawab
     left = ratelimit.consume(client, resources)
 
     try:
@@ -240,13 +238,13 @@ def chat(
 
             partial = total_chars > FULL_DOC_MAX_CHARS
             if not partial:
-                # The whole document fits in the model's context: give it all, no retrieval needed.
+                # muat, kirim semua
                 cur.execute(
                     "SELECT content FROM diyrag.chunks WHERE session_id = %s ORDER BY chunk_index",
                     (session_id,),
                 )
             else:
-                # Too long to send whole: pick the most relevant chunks, kept in document order.
+                # kepanjangan, ambil chunk yang paling relevan (urut sesuai dokumen)
                 query_embedding = to_pgvector(embed_texts(resources, [request.message])[0])
                 cur.execute(
                     "SELECT content FROM ("

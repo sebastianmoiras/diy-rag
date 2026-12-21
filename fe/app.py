@@ -12,14 +12,14 @@ ERROR_MARK = "⚠️"
 st.set_page_config(page_title="DIY RAG", page_icon="📄", layout="centered")
 st.header("Chat with your PDF")
 
-# The session id lives in the URL, so a page refresh keeps the same document.
+# session id disimpen di url biar refresh ga ilang dokumennya
 if "sid" not in st.query_params:
     st.query_params["sid"] = uuid.uuid4().hex
 SESSION_ID = st.query_params["sid"]
 
 
-# A random id kept in the visitor's browser (localStorage), so a refresh or a new tab doesn't reset
-# their daily question count. On Streamlit Cloud the server can't see visitors' real IPs.
+# id random di localStorage browser biar refresh ga reset kuota
+# (streamlit cloud ga ngasih ip asli visitor)
 _VISITOR_JS = """
 export default function(component) {
     const { setStateValue } = component;
@@ -140,18 +140,17 @@ with st.sidebar:
             st.rerun()
     else:
         st.caption("No document yet.")
-    st.caption(f"Max {MAX_UPLOAD_MB} MB per PDF. Documents are deleted automatically after 24 hours.")
+    st.caption(f"Max {MAX_UPLOAD_MB} MB. Auto deleted after 24 hours.")
 
     quota = st.session_state.quota
     if quota and quota.get("limit", 0) > 0:
         st.divider()
         left, limit = quota.get("remaining", 0), quota["limit"]
         st.progress(left / limit, text=f"Questions left today: **{left} / {limit}**")
-        st.caption("Each visitor gets a few free questions a day.")
 
 
 if not st.session_state.ingested:
-    st.write("Upload a PDF, then ask anything about what's inside.")
+    st.write("Upload a PDF and ask anything about it.")
 
     uploaded_file = st.file_uploader("Upload a PDF", type=["pdf"])
 
@@ -159,7 +158,7 @@ if not st.session_state.ingested:
         size_mb = uploaded_file.size / (1024 * 1024)
         too_big = size_mb > MAX_UPLOAD_MB
         if too_big:
-            st.error(f"This file is {size_mb:.1f} MB, the limit is {MAX_UPLOAD_MB} MB.")
+            st.error(f"File too big ({size_mb:.1f} MB), max {MAX_UPLOAD_MB} MB.")
         else:
             st.pdf(uploaded_file)
 
@@ -167,13 +166,13 @@ if not st.session_state.ingested:
             file_bytes = uploaded_file.getvalue()
             files = {"file": (uploaded_file.name, file_bytes, "application/pdf")}
 
-            with st.spinner("Reading and indexing the document..."):
+            with st.spinner("Processing..."):
                 try:
                     response = requests.post(
                         f"{API_BASE_URL}/documents", files=files, headers=HEADERS, timeout=180
                     )
                 except requests.RequestException:
-                    st.error("Can't reach the backend right now. Please try again in a moment.")
+                    st.error("Backend unreachable, try again.")
                     response = None
 
             if response is not None:
@@ -189,7 +188,7 @@ if not st.session_state.ingested:
                     )
                     st.rerun()
                 else:
-                    st.error(f"Couldn't process the document: {error_detail(response)}")
+                    st.error(f"Failed to process: {error_detail(response)}")
 else:
     if "flash" in st.session_state:
         st.success(st.session_state.pop("flash"))
@@ -205,7 +204,7 @@ else:
             st.write(msg["content"])
 
     if out_of_questions():
-        st.info("You've used all your free questions for today. Come back tomorrow!", icon=":material/hourglass_empty:")
+        st.info("Out of questions for today, come back tomorrow!", icon=":material/hourglass_empty:")
 
     user_input = st.chat_input("Ask something about your document...", disabled=out_of_questions())
     if user_input and not out_of_questions():
@@ -217,7 +216,7 @@ else:
         with st.chat_message("assistant"):
             answer = st.write_stream(stream_chat_response(user_input, history))
 
-        # Errors are shown but never stored, so they do not poison the next request's context.
+        # error cuma ditampilin, ga disimpen ke history
         if not str(answer).startswith(ERROR_MARK):
             st.session_state.chat_history.append({"role": "user", "content": user_input})
             st.session_state.chat_history.append({"role": "assistant", "content": answer})

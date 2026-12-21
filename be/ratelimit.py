@@ -1,12 +1,3 @@
-"""Daily question limits for the public demo, stored in Supabase (see supabase/ratelimit.sql in the
-text-to-query repo; both demos share one Supabase project).
-
-The frontend calls this API from Streamlit's servers, so it passes the visitor's IP in X-Client-Id.
-- RATE_LIMIT_PER_DAY questions per visitor (default 3)
-- RATE_LIMIT_GLOBAL_PER_DAY questions for everyone together (default 300), a hard cost cap that
-  also holds if someone calls the API directly with made-up client ids.
-If APP_TOKEN is set, requests must send it in X-App-Token (set the same value in the frontend).
-"""
 import hashlib
 import hmac
 import logging
@@ -40,7 +31,7 @@ def client_key(
     x_client_id: str | None = Header(default=None),
     x_session_id: str | None = Header(default=None),
 ) -> str:
-    # Older frontends only send the session id; better than nothing.
+    # frontend lama cuma kirim session id
     client_id = (x_client_id or x_session_id or "").strip()[:200]
     if not client_id:
         raise HTTPException(status_code=400, detail="X-Client-Id header is required.")
@@ -58,7 +49,6 @@ def remaining(key: str = Depends(client_key), resources: Resources = Depends(get
 
 
 def consume(key: str = Depends(client_key), resources: Resources = Depends(get_resources)) -> int:
-    """FastAPI dependency: use one question, or answer 429. Returns how many are left."""
     if PER_DAY <= 0:
         return -1
     try:
@@ -77,6 +67,6 @@ def consume(key: str = Depends(client_key), resources: Resources = Depends(get_r
     except HTTPException:
         raise
     except Exception:
-        # Fail closed: an unbounded LLM bill is worse than a paused demo.
+        # kalo error tolak aja, daripada tagihan llm jebol
         logger.exception("Rate limit check failed")
         raise HTTPException(status_code=503, detail="Couldn't check the question limit. Try again shortly.")
