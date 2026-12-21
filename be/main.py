@@ -22,6 +22,8 @@ logger = logging.getLogger("diy_rag")
 # Vercel rejects request bodies above ~4.5 MB, so stay under that by default.
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_MB", "4")) * 1024 * 1024
 MAX_CHUNKS = int(os.getenv("MAX_CHUNKS", "1500"))
+# Documents up to this size go to the model whole (~30k tokens); longer ones use vector search.
+FULL_DOC_MAX_CHARS = int(os.getenv("FULL_DOC_MAX_CHARS", "120000"))
 EMBED_BATCH_SIZE = 64
 INSERT_BATCH_SIZE = 100
 SESSION_TTL_SECONDS = int(os.getenv("SESSION_TTL_HOURS", "24")) * 3600
@@ -229,39 +231,43 @@ def chat(
     left = ratelimit.consume(client, resources)
 
     try:
-        query_embedding = to_pgvector(embed_texts(resources, [request.message])[0])
-
-        # Small documents hand over the whole thing; large ones are bounded to max_context_chunks.
         with resources.db() as cur:
-            # Pick the most relevant chunks, then put them back in document order so the
-            # model reads them as running text (this matters for "summarize" questions).
             cur.execute(
-                "SELECT filename, content FROM ("
-                "  SELECT filename, content, chunk_index FROM diyrag.chunks WHERE session_id = %s "
-                "  ORDER BY embedding <=> %s::vector LIMIT %s"
-                ") top ORDER BY chunk_index",
-                (session_id, query_embedding, resources.max_context_chunks),
+                "SELECT max(filename), coalesce(sum(length(content)), 0) FROM diyrag.chunks WHERE session_id = %s",
+                (session_id,),
             )
-            fetched = cur.fetchall()
-            filename = fetched[0][0] if fetched else "the document"
-            results = [row[1] for row in fetched]
+            filename, total_chars = cur.fetchone()
+
+            partial = total_chars > FULL_DOC_MAX_CHARS
+            if not partial:
+                # The whole document fits in the model's context: give it all, no retrieval needed.
+                cur.execute(
+                    "SELECT content FROM diyrag.chunks WHERE session_id = %s ORDER BY chunk_index",
+                    (session_id,),
+                )
+            else:
+                # Too long to send whole: pick the most relevant chunks, kept in document order.
+                query_embedding = to_pgvector(embed_texts(resources, [request.message])[0])
+                cur.execute(
+                    "SELECT content FROM ("
+                    "  SELECT content, chunk_index FROM diyrag.chunks WHERE session_id = %s "
+                    "  ORDER BY embedding <=> %s::vector LIMIT %s"
+                    ") top ORDER BY chunk_index",
+                    (session_id, query_embedding, resources.max_context_chunks),
+                )
+            results = [row[0] for row in cur.fetchall()]
     except Exception:
         logger.exception("Retrieval failed")
-        raise HTTPException(status_code=502, detail="Couldn't search the document. Please try again.")
+        raise HTTPException(status_code=502, detail="Couldn't read the document. Please try again.")
 
-    context = "\n\n---\n\n".join(results)
-
+    context = "\n\n".join(results)
+    scope = " (only the parts most relevant to the question, because the document is long)" if partial else ""
     system_prompt = (
-        f'You are a helpful assistant for questions about a document the user uploaded, "{filename}". '
-        "The excerpts below come from that document (in reading order, possibly with gaps). "
-        "When the user says \"it\", \"this\" or \"the document\", they mean this document.\n"
-        "- Answer from the excerpts. Broad questions such as what the document is about, a summary, "
-        "its main points or a list of its requirements should be answered by summarising the excerpts.\n"
-        "- Only say the document doesn't cover something when the excerpts truly contain nothing relevant, "
-        "and then say briefly what the document does cover.\n"
-        "- Never use outside knowledge to fill in facts about the document.\n"
-        "- Always reply in the language the user wrote their question in, even if the document is in another language.\n\n"
-        f"Excerpts:\n{context}"
+        f'The user uploaded a document, "{filename}". Its text is below{scope}. '
+        "Use it to answer the user's questions.\n\n"
+        f"<document>\n{context}\n</document>\n\n"
+        "Always reply in the same language as the user's latest message (an English question gets an English "
+        "answer), even when the document is written in another language."
     )
 
     messages = [{"role": "system", "content": system_prompt}]
